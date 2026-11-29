@@ -241,7 +241,15 @@ private:
     // threads
     std::vector<std::unique_ptr<Thread>> threads_;
     std::unordered_map<Ctx*, Thread*> byCtx_;
-    std::unordered_map<uint32_t, Thread*> byOsCtx_;
+    // OSContext address -> the activation that continues it, with the image's r1 and SRR0 as of the thread's suspension. An
+    // image that no longer holds them was rewritten by the guest (OSInitContext), so the activation is stale.
+    struct Binding {
+        Thread* thread;
+        uint32_t sp, srr0;
+    };
+    std::unordered_map<uint32_t, Binding> byOsCtx_;
+    void bindContext(uint32_t osctx, Thread* t);
+    void abandon(Thread* t);           // drops every context bound to t; its fiber is reaped later, never resumed
     Thread* cur_ = nullptr;
     void* supervisor_ = nullptr;
     StopReport report_;

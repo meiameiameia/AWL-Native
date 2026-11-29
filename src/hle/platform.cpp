@@ -278,8 +278,7 @@ void Platform::deliverException(Ctx& c, uint32_t exception, uint32_t fn, uint32_
     const uint32_t x = mem_.r32(kOsCurrentContext);
     if (!x) stopPlatform(c, exception, "interrupt delivered while the OS has no current context");
     writeContextImage(c, x, true);
-    byOsCtx_[x] = t;
-    t->osContext = x;
+    bindContext(x, t);
     Ctx* i = irqCtx(t, c);
     i->msr = (c.msr & ~kMsrEE) | kMsrFP;
     // The vector tail ends with stwu r1,-8(r1) (0x801B1CC8-0x801B1CD0): the handler runs in a frame of its own below the
@@ -317,6 +316,10 @@ void Platform::deliverException(Ctx& c, uint32_t exception, uint32_t fn, uint32_
 
 void Platform::switchTo(Thread* t) {
     Thread* me = cur_;
+    // What me's images hold at the moment it stops running (the interrupt paths still adjust the saved r1 after the platform
+    // wrote the image). A later difference means the guest rewrote an image while me was suspended; see osLoadContext.
+    for (auto& [x, b] : byOsCtx_)
+        if (b.thread == me) { b.sp = mem_.r32(x + 4); b.srr0 = mem_.r32(x + kOffSrr0); }
     cur_ = t;
     SwitchToFiber(t->fiber);
     // resumed: whoever switched back set cur_ to this thread
@@ -351,9 +354,18 @@ void Platform::osSaveContext(Ctx& c) {
         c.r[3] = 0;
         return;
     }
-    byOsCtx_[x] = t;
-    t->osContext = x;
+    bindContext(x, t);
     c.r[3] = 0;
+}
+
+void Platform::bindContext(uint32_t x, Thread* t) {
+    byOsCtx_[x] = Binding{t, mem_.r32(x + 4), mem_.r32(x + kOffSrr0)};
+    t->osContext = x;
+}
+
+void Platform::abandon(Thread* t) {
+    t->dead = true;
+    for (auto it = byOsCtx_.begin(); it != byOsCtx_.end();) { if (it->second.thread == t) it = byOsCtx_.erase(it); else ++it; }
 }
 
 // Frees the fibers and contexts of exited threads. Only called from a fiber other than the dead one.
@@ -376,15 +388,28 @@ void Platform::osLoadContext(Ctx& c) {
     const uint16_t state = mem_.r16(x + kOffState);
     if (state & 2) mem_.w16(x + kOffState, static_cast<uint16_t>(state & ~2u));
     Thread* target = nullptr;              // no container iterator may live across a fiber switch (debug iterators are registered with the container)
+    Thread* stale = nullptr;
     {
         const auto it = byOsCtx_.find(x);
-        if (it != byOsCtx_.end()) target = it->second;
+        if (it != byOsCtx_.end()) {
+            target = it->second.thread;
+            // OSLoadContext runs what the image holds. A thread cancelled while suspended leaves its activation bound here; once
+            // OSInitContext rewrites the image for a new thread (the movie player does this with the same two OSThreads on every
+            // playback), r1 or SRR0 differ from what the image held when it was suspended and the new thread starts from it.
+            if (target != me && (mem_.r32(x + 4) != it->second.sp || mem_.r32(x + kOffSrr0) != it->second.srr0)) {
+                stale = target;
+                target = nullptr;
+            }
+        }
+    }
+    if (stale) {
+        trace().line("thread %u abandoned: its context %08X was rewritten t=%llu", stale->id, x, static_cast<unsigned long long>(now()));
+        abandon(stale);
     }
     if (me->exiting && target != me) {
         // The exiting thread leaves for good: nothing may resume this fiber, so drop every context bound to it (the idle context
         // may have been bound to it by an interrupt taken in the idle loop).
-        me->dead = true;
-        for (auto it = byOsCtx_.begin(); it != byOsCtx_.end();) { if (it->second == me) it = byOsCtx_.erase(it); else ++it; }
+        abandon(me);
     }
     if (target) {
         if (target->dead) stopPlatform(c, x, "OSLoadContext of the context of an exited thread");
@@ -424,11 +449,10 @@ void Platform::startThreadFromImage(Ctx& from, uint32_t x) {
     t->entry = m.r32(x + kOffSrr0);
     t->exitFn = m.r32(x + 0x84);
     t->started = true;
-    t->osContext = x;
     t->fiber = CreateFiberEx(128 * 1024, 4 * 1024 * 1024, 0, &Platform::fiberMain, t);
     if (!t->fiber) stopPlatform(from, x, "CreateFiberEx failed");
     byCtx_[n] = t;
-    byOsCtx_[x] = t;
+    bindContext(x, t);
     trace().line("thread %u start ctx=%08X entry=%08X sp=%08X t=%llu", t->id, x, t->entry, n->r[1], static_cast<unsigned long long>(now()));
     threads_.push_back(std::move(th));
     Thread* me = threadOf(from);

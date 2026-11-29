@@ -182,6 +182,46 @@ void fCallback(Ctx& c) {
     st32(c, c.r[1] + 4, 0xBADBAD00);
     ret(c, 0x80002504);
 }
+// A thread that blocks and is then cancelled while suspended; its OSThread memory is reused for a new thread with the
+// same entry and stack, as the game's movie player does with its two threads on every playback.
+void fCancelWorker(Ctx& c) {   // 0x80002C00: thread entry with the parameter in r3
+    at(c, 0x80002C00, 2);
+    const uint32_t savedLr = c.lr;
+    if (c.r[3] == 77) {
+        c.r[3] = kThreadMem;
+        AWL_CALL(c, 0x80002C08, 0x801B2D8C, stubSave);        // blocks: SelectThread saves its context ...
+        c.r[3] = kCtxMain;
+        AWL_CALL(c, 0x80002C10, 0x801B2E0C, stubLoad);        // ... and switches away
+        mark(c, kMarkBase + 80, 1);                           // the cancelled thread continued: must never run
+    } else {
+        mark(c, kMarkBase + 84, c.r[3]);
+    }
+    c.r[3] = kCtxMain;
+    AWL_CALL(c, 0x80002C20, 0x801B2E0C, stubLoad);
+    c.lr = savedLr;
+    ret(c, 0x80002C30);
+}
+void fCancelMain(Ctx& c) {   // 0x80002D00
+    at(c, 0x80002D00, 2);
+    const uint32_t savedLr = c.lr;
+    c.r[3] = kCtxMain;
+    AWL_CALL(c, 0x80002D04, 0x801B2D8C, stubSave);
+    c.r[3] = kThreadMem;
+    AWL_CALL(c, 0x80002D10, 0x801B2E0C, stubLoad);            // the worker runs until it blocks
+    // OSCancelThread (state 0, no context save), then OSInitContext again in the same memory.
+    st16(c, kThreadMem + 0x2C8, 0);
+    st32(c, kThreadMem + 4, 0x80180000);
+    st32(c, kThreadMem + 0xC, 88);
+    st32(c, kThreadMem + 0x84, 0);
+    st32(c, kThreadMem + 0x198, 0x80002C00);
+    st32(c, kThreadMem + 0x19C, 0x9032);
+    st16(c, kThreadMem + 0x2C8, 1);
+    c.r[3] = kThreadMem;
+    AWL_CALL(c, 0x80002D20, 0x801B2E0C, stubLoad);            // must start the new thread from the image
+    mark(c, kMarkBase + 88, 1);
+    c.lr = savedLr;
+    ret(c, 0x80002D30);
+}
 void fDisableSched(Ctx& c) { at(c, 0x801B6B98, 1); seq(c, 1); ret(c, 0x801B6B9C); }
 void fEnableSched(Ctx& c) { at(c, 0x801B6BD8, 1); seq(c, 2); ret(c, 0x801B6BDC); }
 void fReschedule(Ctx& c) { at(c, 0x801B70A4, 1); seq(c, 3); ret(c, 0x801B70A8); }
@@ -193,6 +233,7 @@ const FnEntry kFunctions[] = {
     {0x80002000, fMain},         {0x80002100, fThread},      {0x80002200, fIrq},          {0x80002300, fIntrMain},
     {0x80002400, fCbMain},       {0x80002500, fCallback},    {0x80002600, fDecMain},      {0x80002700, fPadMain},
     {0x80002800, fExitMain},     {0x80002900, fExitThread1}, {0x80002A00, fExitThread2}, {0x80002B00, fIdleMain},
+    {0x80002C00, fCancelWorker}, {0x80002D00, fCancelMain},
     {0x80003D00, stubIdlePost},
     {0x80003900, stubTrigger},   {0x80003A00, stubClear},    {0x80003B00, stubCallbackTrigger}, {0x80003C00, stubDecTrigger},
     {0x801B2D8C, stubSave},      {0x801B2E0C, stubLoad},     {0x801B6B98, fDisableSched}, {0x801B6BD8, fEnableSched},
@@ -373,6 +414,24 @@ void testThreadExitAndReuse(Rig& r) {
     CHECK(Platform::get().reaped >= 1);          // its fiber was freed
 }
 
+// OSLoadContext restores whatever the OSContext image holds. Once OSInitContext has rewritten the image of a thread that
+// was cancelled while suspended, loading it runs the new entry with the new parameter; the old continuation is gone.
+void testThreadCancelAndReuse(Rig& r) {
+    GuestMem m = r.g();
+    m.w32(kThreadMem + 4, 0x80180000);
+    m.w32(kThreadMem + 0xC, 77);
+    m.w32(kThreadMem + 0x198, 0x80002C00);
+    m.w32(kThreadMem + 0x19C, 0x9032);
+    r.boot->r[1] = 0x80190000;
+    const uint64_t reapedBefore = Platform::get().reaped;
+    const bool ok = Platform::get().run(*r.boot, 0x80002D00);
+    CHECK(ok && !Platform::get().report().stopped);
+    CHECK(m.r32(kMarkBase + 80) == 0);           // the cancelled thread never continued
+    CHECK(m.r32(kMarkBase + 84) == 88);          // the new thread started with its own parameter
+    CHECK(m.r32(kMarkBase + 88) == 1);           // main resumed after the new thread switched back
+    CHECK(Platform::get().reaped > reapedBefore);   // the cancelled thread's fiber was freed
+}
+
 void testPad(Rig& r) {
     GuestMem m = r.g();
     for (uint32_t i = 0; i < 48; ++i) m.w8(kMarkBase + 128 + i, 0xEE);      // garbage the handler must overwrite
@@ -505,6 +564,7 @@ int main() try {
     { Rig r; testInterrupt(r); }
     { Rig r; testDecrementer(r); }
     { Rig r; testThreadExitAndReuse(r); }
+    { Rig r; testThreadCancelAndReuse(r); }
     { Rig r; testPad(r); }
     { Rig r; testPadProvider(r); }
     { Rig r; testPadProviderAbsent(r); }
