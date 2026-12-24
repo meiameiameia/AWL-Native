@@ -4,7 +4,7 @@
 
 The goal is to play the game on a modern PC without an emulator in the loop: native performance, a clean installer and settings, opt-in enhancements such as higher resolution and widescreen, and mod support. By default it should look and behave exactly like the original. The target is the North American GameCube release (`GYWEE9`). This is an unofficial fan project. You need your own copy of the game: no game code or data is included here, now or later.
 
-> **Status: early development, not yet playable.** The whole game program is recompiled to native code and runs in a native window: the logos and the title screen draw at full speed. Starting a new game now plays the opening scenes up to the moment you first control the hero. There is no saving and no sound yet.
+> **Status: early development, not yet playable.** The whole game program is recompiled to native code and runs in a native window: the logos and the title screen draw at full speed. You can start a new game, walk around the farm by day and by night, look after the cow, sleep through to the next day, save and continue. Much of the valley has not been tested yet, and there is no sound.
 
 ## How it works
 
@@ -21,7 +21,7 @@ The recompiled code is generated on your machine from your own disc. It is never
 | P0 | Prove that recompilation works for this game | ✅ Done |
 | P1 | The recompiled game boots into its main loop | ✅ Done, checked against the original |
 | P2 | Graphics: logos, title screen and menus in a game window | ✅ Done |
-| P3 | A playable farm: input, saves, gameplay | 🔧 In progress: New Game reaches the farm; no saving yet |
+| P3 | A playable farm: input, saves, gameplay | 🔧 In progress: days and nights on the farm work, with saving; the village comes next |
 | P4 | Music and sound | Planned |
 | P5 | Installer, first-run setup from your disc, settings, mod loading | Planned |
 | P6 | Enhancements: resolution, widescreen, texture packs, code mods | Planned |
@@ -51,11 +51,13 @@ build\Release\awl-recomp.exe gen --full --dol rom\main.dol --rel-dir disc\files 
 cmake -S . -B build
 cmake --build build --config Release --target awl-host
 
-# 4. Run it in a window (Enter = Start, Space = A, Backspace = B, WASD = stick, F11 fullscreen, Esc quits)
+# 4. Run it in a window (Enter = Start, Space = A, Backspace = B, X = X, WASD = stick, F11 fullscreen, Esc asks before quitting)
 build\Release\awl-host.exe --dol rom\main.dol --window
 ```
 
-`rom/`, `disc/`, `build/` and everything generated from the game are ignored by Git.
+Saves go to a memory card image, `saves\memcard_a.raw`, created on first use. `--memcard <file>` uses another one.
+
+`rom/`, `disc/`, `saves/`, `build/` and everything generated from the game are ignored by Git.
 
 ## Earlier work
 
