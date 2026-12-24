@@ -15,6 +15,7 @@
 // is given; --realtime-pace sleeps so guest retraces happen at 59.94 Hz of wall time (implied by --window; it never changes what the guest
 // computes); --capture-frames N DIR writes BMPs of the first N presented frames (headless or windowed; DIR belongs under build/);
 // --gfx-warp forces the software Direct3D device. In window mode the keyboard and XInput controller 0 feed PADRead while the window has focus. Without these options the host is the deterministic console host.
+// Test tool, off unless set: AWL_DEBUG_WEATHER=<0-5>@<frame> sets the game's weather once at that presented frame (debug_weather.h).
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +25,7 @@
 
 #include "boot.h"
 #include "capture_parse.h"
+#include "debug_weather.h"
 #include "dev_efb.h"
 #include "dev_vi.h"
 #include "devices.h"
@@ -155,6 +157,11 @@ int main(int argc, char** argv) {
         if (!retracesGiven) cfg.mainLoopRetraces = ~0u;
         if (!limitGiven) limit = ~0ull;
     }
+    DebugWeather debugWeather;          // frame 0 = not requested
+    if (const char* w = std::getenv("AWL_DEBUG_WEATHER")) {
+        std::string why;
+        if (!parseDebugWeather(w, debugWeather, why)) { std::fprintf(stderr, "AWL_DEBUG_WEATHER=%s: %s\n", w, why.c_str()); return 2; }
+    }
     if (dolPath.empty()) {
         std::fprintf(stderr, "usage: awl-host --dol <main.dol> [--disc disc] [--trace file] [--retraces N] [--limit N] [--pad neutral|xinput]\n"
                              "                [--calls DEPTH] [--dump-boot FILE] [--dump-mem FILE] [--realtime] [--bench RETRACE] [--memcard FILE|none]\n");
@@ -177,6 +184,7 @@ int main(int argc, char** argv) {
     machine.lc = lc.data();
     machine.setLimit(limit);
     Platform& plat = Platform::get();
+    ViRetraceHook videoHook;
     trace().open(tracePath);
     plat.attach(machine, cfg);
     BootLayout layout;
@@ -241,14 +249,14 @@ int main(int argc, char** argv) {
                 },
                 v);
         }
-        setViRetraceHook([v, &plat](const ViFrameInfo* f) {
+        videoHook = [v, &plat](const ViFrameInfo* f) {
             gfx::FrameDesc d;
             if (f) {
                 d.xfbAddr = f->xfbAddr; d.width = f->width; d.height = f->height; d.strideBytes = f->strideBytes;
                 d.interlaced = f->interlaced; d.latchIndex = f->latchIndex;
             }
             if (v->onRetrace(f ? &d : nullptr) == gfx::RetraceAction::Quit) plat.requestExit(v->error().empty() ? "window closed" : "video output failed");
-        });
+        };
     }
 #endif
 
@@ -260,6 +268,27 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::printf("awl-host: %u recompiled functions, entry 0x%08X, trace %s\n", machine.functionCount, dol.entry, tracePath.c_str());
+
+    uint64_t presentedFrames = 0;       // retraces that show a new framebuffer: the numbering of --capture-frames
+    if (debugWeather.frame) {
+        std::printf("awl-host: AWL_DEBUG_WEATHER is set (test tool): weather %u at presented frame %u\n", debugWeather.value, debugWeather.frame);
+        setViRetraceHook([&, c = ctx.get()](const ViFrameInfo* f) {
+            if (f && ++presentedFrames == debugWeather.frame) {
+                std::string why;
+                const GuestMem guest(mem.data());
+                if (applyDebugWeather(guest, c->r[13], debugWeather.value, why)) {
+                    std::printf("awl-host: AWL_DEBUG_WEATHER: weather set to %u at frame %u\n", debugWeather.value, debugWeather.frame);
+                    trace().line("debug-weather value=%u frame=%u", debugWeather.value, debugWeather.frame);
+                } else {
+                    std::fprintf(stderr, "awl-host: AWL_DEBUG_WEATHER: %s\n", why.c_str());
+                    plat.requestExit("AWL_DEBUG_WEATHER could not be applied");
+                }
+            }
+            if (videoHook) videoHook(f);
+        });
+    } else if (videoHook) {
+        setViRetraceHook(videoHook);
+    }
 
     const bool ok = plat.run(*ctx, dol.entry);
     const StopReport& r = plat.report();

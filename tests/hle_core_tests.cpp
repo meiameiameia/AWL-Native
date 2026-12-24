@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "debug_weather.h"
 #include "dev_efb.h"
 #include "devices.h"
 #include "dvd.h"
@@ -622,13 +623,36 @@ void testEfb() {
     CHECK(efbRead(*r.ctx, 0xC8400000, 4) == 0x00FFFFFF);        // default again
 }
 
+// AWL_DEBUG_WEATHER. Expectations: the setter 800158B4 stores its argument at +0x24 and +0x20 of the object and calls
+// 800102D0 (stores 0xFFFFFFFF) on +0x04, +0x0C and +0x14; the object pointer is at r13-0x57EC (docs/research/weather.md).
+void testDebugWeather() {
+    DebugWeather w;
+    std::string why;
+    CHECK(parseDebugWeather("5@7000", w, why) && w.value == 5 && w.frame == 7000);
+    CHECK(parseDebugWeather("0@1", w, why) && w.value == 0 && w.frame == 1);
+    for (const char* bad : {"6@100", "9@100", "-1@100", "3", "3@", "3@0", "3@12x", "33@100", "@100", " 3@100", "3@4294967296", ""})
+        CHECK(!parseDebugWeather(bad, w, why) && !why.empty());
+
+    Rig r;
+    const GuestMem mem(r.mem.data());
+    constexpr uint32_t r13 = 0x8034E9C0, object = 0x815E78C0;
+    CHECK(!applyDebugWeather(mem, r13, 3, why) && !why.empty());     // no object yet: nothing written
+    mem.w32(r13 - 0x57EC, object);
+    for (uint32_t off = 0; off < 0x34; off += 4) mem.w32(object + off, 0x11110000u + off);
+    CHECK(applyDebugWeather(mem, r13, 4, why));
+    for (uint32_t off = 0; off < 0x34; off += 4) {
+        const uint32_t want = off == 0x20 || off == 0x24 ? 4u : off == 0x04 || off == 0x0C || off == 0x14 ? 0xFFFFFFFFu : 0x11110000u + off;
+        CHECK(mem.r32(object + off) == want);
+    }
+}
+
 }  // namespace
 
 int main() try {
     const struct { const char* name; void (*fn)(); } tests[] = {
         {"time constants", testTimeConstants}, {"events and clock", testEventQueueAndClock}, {"PI", testPi}, {"VI", testVi},
         {"main-loop criterion", testMainLoopCriterion}, {"call trace arguments", testCallTraceArguments}, {"SI", testSi}, {"DSP mailbox", testDspMailbox}, {"AI DMA rate", testAiDmaRate}, {"EXI", testExi}, {"GX", testGx}, {"DVD", testDvd}, {"DVD FST validation", testDvdFstValidation},
-        {"DVD corrupt extraction", testDvdCorruptExtraction}, {"EFB access", testEfb},
+        {"DVD corrupt extraction", testDvdCorruptExtraction}, {"EFB access", testEfb}, {"debug weather", testDebugWeather},
     };
     for (const auto& t : tests) {
         std::printf("[%s]\n", t.name);
