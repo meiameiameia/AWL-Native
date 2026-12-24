@@ -173,7 +173,9 @@ void Core::bindMap(uint32_t map, TexBinding& out) {
         for (uint32_t d = std::max<uint32_t>(b.width, b.height); d > 1; d >>= 1) ++possible;
         levels = std::min<uint32_t>({possible, static_cast<uint32_t>(std::ceil(s.maxLod)) + 1, 11u});
     }
-    if (preloaded && levels > 1) fail("preloaded texture with a mip chain (map " + std::to_string(map) + ", TMEM line offset " + std::to_string(bitsOf(regs[3], 0, 15)) + "): the bank layout of the lower levels is not modelled", base);
+    // A preloaded mip chain is split over the two TMEM offsets (loadTexture); for RGBA8, whose every level also splits into AR and
+    // GB lines, the game has not been seen to use one and the layout is not modelled.
+    if (preloaded && levels > 1 && format == 6) fail("preloaded RGBA8 texture with a mip chain (map " + std::to_string(map) + ", TMEM line offset " + std::to_string(bitsOf(regs[3], 0, 15)) + "): its bank layout is not modelled", base);
     // Aliasing of an earlier EFB copy (convention 8): same start address, destination bytes unchanged since the copy.
     bool aliased = false;
     for (CopyRecord& rec : copies_) {
@@ -248,12 +250,15 @@ void Core::rebuildPipeline() {
                       static_cast<AlphaLogic>(bitsOf(af, 22, 2))};
 
     // Fog: inverse of libogc GX_SetFog (A as the top 20 bits of a float, C likewise, B = mantissa/2^23 * 2^(shift-1)).
+    // The exponent shift belongs to the perspective formula only, where A is stored divided by 2^shift. Orthographic fog is
+    // ze = A * z as stored: the game's GXSetFog (main.dol 0x801D1978) writes neither FOG_PARAM_1 nor 2 for it, so both still
+    // hold what the last perspective call left there (docs/research/gfx-dx11.md, "Orthographic fog").
     FogState& fg = s.fog;
     const uint32_t f3 = bp_[0xF1];
     fg.type = static_cast<FogType>(bitsOf(f3, 21, 3));
     fg.orthographic = bitsOf(f3, 20, 1) != 0;
     const uint32_t shift = bitsOf(bp_[0xF0], 0, 5);
-    fg.a = std::ldexp(fl(bitsOf(bp_[0xEE], 0, 20) << 12), static_cast<int>(shift));
+    fg.a = std::ldexp(fl(bitsOf(bp_[0xEE], 0, 20) << 12), fg.orthographic ? 0 : static_cast<int>(shift));
     fg.b = std::ldexp(static_cast<float>(bitsOf(bp_[0xEF], 0, 24)) / 8388608.0f, static_cast<int>(shift) - 1);
     fg.c = fl(bitsOf(f3, 0, 20) << 12);
     fg.color[0] = static_cast<uint8_t>(bitsOf(bp_[0xF2], 16, 8));

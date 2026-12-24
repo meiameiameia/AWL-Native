@@ -138,6 +138,9 @@ void Core::tlutLoad() {
 // writes the RAM address to 0x60, the even and odd TMEM offsets, in lines, to 0x61/0x62, and the line count and tile type to
 // 0x63, which starts the copy). A texture bound with the "preloaded" image type (bit 21 of TX_SETIMAGE1) is then sampled from
 // TMEM, so later changes of the RAM copy do not reach it: the game frees the RAM copy of its font after preloading it.
+// A mipmapped texture is preloaded one level per write of 0x63, and the SDK swaps the two offsets at every level: the offset
+// written to 0x61 receives the level, so levels 0, 2, ... pile up from the map's even offset and levels 1, 3, ... from its odd one
+// (traced on the game's lit windows and lamps, docs/research/gx-core.md section 8). loadTexture gathers them in that order.
 void Core::texPreload() {
     const uint32_t src = (bp_[0x60] & 0xFFFFFF) << 5, even = (bp_[0x61] & 0x7FFF) << 5;
     const uint32_t count = bp_[0x63] & 0x7FFF, type = (bp_[0x63] >> 15) & 3;
@@ -176,18 +179,31 @@ std::shared_ptr<const Texture> Core::loadTexture(const TexRequest& req) {
     }
     const bool fromTmem = (req.addr & 0x80000000u) != 0;
     const uint32_t srcAddr = req.addr & 0x7FFFFFFFu;
-    std::vector<uint8_t> gathered;   // preloaded RGBA8: the AR and GB lines of the two banks put back in RAM order
-    const uint8_t* raw = fromTmem ? (uint64_t(srcAddr) + total <= tmem_.size() ? tmem_.data() + srcAddr : nullptr) : mem_.read(srcAddr, total);
-    if (raw && fromTmem && req.format == 6) {
+    std::vector<uint8_t> gathered;   // preloaded texture split over both offsets: put back in the order it has in RAM
+    const uint8_t* raw = nullptr;
+    auto inTmem = [&](uint64_t at, uint64_t bytes) -> const uint8_t* { return at + bytes <= tmem_.size() ? tmem_.data() + at : nullptr; };
+    if (!fromTmem) {
+        raw = mem_.read(srcAddr, total);
+    } else if (req.format == 6) {   // RGBA8: the AR lines from the even offset, the GB lines from the odd one (one level: bindMap)
         const uint32_t tiles = total / 64;
-        if (uint64_t(req.tmemOdd) + tiles * 32 > tmem_.size() || uint64_t(srcAddr) + tiles * 32 > tmem_.size()) raw = nullptr;
-        else {
+        if (inTmem(srcAddr, tiles * 32) && inTmem(req.tmemOdd, tiles * 32)) {
             gathered.resize(total);
             for (uint32_t t = 0; t < tiles; ++t) {
                 std::memcpy(gathered.data() + t * 64, tmem_.data() + srcAddr + t * 32, 32);
                 std::memcpy(gathered.data() + t * 64 + 32, tmem_.data() + req.tmemOdd + t * 32, 32);
             }
             raw = gathered.data();
+        }
+    } else if (n == 1) {
+        raw = inTmem(srcAddr, total);
+    } else {                        // mip chain: even levels one after another from the even offset, odd levels from the odd one
+        gathered.resize(total);
+        uint64_t next[2] = {srcAddr, req.tmemOdd};
+        raw = gathered.data();
+        for (uint32_t l = 0; l < n && raw; ++l) {
+            if (const uint8_t* level = inTmem(next[l & 1], lv[l].bytes)) std::memcpy(gathered.data() + lv[l].off, level, lv[l].bytes);
+            else raw = nullptr;
+            next[l & 1] += lv[l].bytes;
         }
     }
     if (!raw) fail((fromTmem ? "preloaded texture beyond texture memory at " : "texture data outside memory at ") + std::to_string(srcAddr), 0x94);

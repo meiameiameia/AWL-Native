@@ -309,6 +309,29 @@ void testBlendAndTev() {
     if (p.maps[0].image) check(p.maps[0].image->rgba[0] == (0xFFu | 0x40u << 8 | 0x20u << 16 | 0x80u << 24), "RGBA8 tile decodes AR then GB planes");
 }
 
+// Fog constants. Perspective: ze = A / (B - z) and libogc stores A divided by 2^shift (b_expn) with B reduced by the same
+// power, so A comes back as A_reg * 2^shift. Orthographic: ze = A * z with A as stored; the shift belongs to B_SHF, which the
+// orthographic formula does not use. The game's GXSetFog leaves FOG_PARAM_1/2 untouched for orthographic fog, so the light map
+// of the hero's house is drawn with shift 1 and b magnitude 0x40000F left over from a perspective "no fog" call.
+void testFogConstants() {
+    Rig r;
+    // GX_SetFog(linear, start 20, end 60, near 0, far 100) on an orthographic projection: A = (100-0)/(60-20) = 2.5 (0x40200000),
+    // C = (20-0)/(60-20) = 0.5 (0x3F000000); FOG_PARAM_0/3 hold the top 20 bits of the floats.
+    auto fogOf = [&](bool orthographic) {
+        Stream s = base2d();
+        s.bp(0xEE, 0x40200).bp(0xEF, 0x40000F).bp(0xF0, 1).bp(0xF1, 0x3F000u | (orthographic ? 1u << 20 : 0u) | 2u << 21).bp(0xF2, 0x808080);
+        s.cp(0x50, 1u << 9).cp(0x70, 3u << 1);
+        s.drawHdr(0x90, 3);
+        for (int i = 0; i < 3; ++i) s.u16(uint16_t(i)).u16(0);
+        r.feed(s);
+        return r.rec.draws.back().state.fog;
+    };
+    const FogState o = fogOf(true);
+    check(o.type == FogType::Linear && o.orthographic && near(o.a, 2.5f) && near(o.c, 0.5f), "orthographic fog: A is not scaled by the left-over exponent shift");
+    const FogState p = fogOf(false);
+    check(!p.orthographic && near(p.a, 5.0f) && near(p.c, 0.5f), "perspective fog: A is scaled by the exponent shift");
+}
+
 void testTextureFormats() {
     Rig r;
     Mem& m = r.mem;
@@ -403,25 +426,108 @@ void testTexturePreload() {
     m.bytes[0x5000] = 0; m.bytes[0x5001] = 0; m.bytes[0x5020] = 0; m.bytes[0x5021] = 0;
     t = bindWith(6, 4, 4, 0x5000, 0x200000 | 0x10, 0x20);
     check(t && t->rgba[0] == (0x10u | 0x20u << 8 | 0x30u << 16 | 0x80u << 24), "preloaded RGBA8 is gathered from the even and odd banks");
-    // A preloaded map that asks for a mip chain (mip filter and max LOD above 0) is not modelled: it must fail loudly, not silently use one
-    // level. With max LOD 0 the same mip filter needs only the base level and works.
-    auto bindMips = [&](uint32_t maxLod16) {
-        Stream s = base2d();
-        s.bp(0x28, 0x40).bp(0x88, 7u | 7u << 10).bp(0x94, 0x4000 >> 5).bp(0x8C, 0x200000 | 0x40).bp(0x90, 0).bp(0x80, 6u << 5).bp(0x84, maxLod16 << 8).bp(0x98, 0);
-        s.cp(0x50, 1u << 9).cp(0x70, 3u << 1);
-        s.drawHdr(0x90, 3);
-        for (int i = 0; i < 3; ++i) s.u16(uint16_t(i)).u16(0);
-        return s;
-    };
-    std::string msg;
-    check(r.feedFails(bindMips(32), &msg) && msg.find("preloaded texture with a mip chain") != std::string::npos, "a preloaded map with a mip chain fails loudly");
-    // (a failed feed leaves the stream mid-command, so the second case runs in a rig of its own)
-    Rig r2;
-    r2.mem.bytes[0x4000] = 0x1F;
-    Stream pre2;
-    pre2.bp(0x60, 0x4000 >> 5).bp(0x61, 0x40).bp(0x62, 0).bp(0x63, 1u | 1u << 15);
-    r2.feed(pre2);
-    check(!r2.feedFails(bindMips(0)) && r2.rec.draws.back().state.maps[0].image && r2.rec.draws.back().state.maps[0].image->levelCount == 1, "a preloaded map with max LOD 0 binds its single level");
+    // With max LOD 0 a mip filter needs only the base level.
+    t = nullptr;
+    Stream one = base2d();
+    one.bp(0x28, 0x40).bp(0x88, 7u | 7u << 10).bp(0x94, 0x4000 >> 5).bp(0x8C, 0x200000 | 0x40).bp(0x90, 0).bp(0x80, 6u << 5).bp(0x84, 0).bp(0x98, 0);
+    one.cp(0x50, 1u << 9).cp(0x70, 3u << 1);
+    one.drawHdr(0x90, 3);
+    for (int i = 0; i < 3; ++i) one.u16(uint16_t(i)).u16(0);
+    check(!r.feedFails(one) && r.rec.draws.back().state.maps[0].image && r.rec.draws.back().state.maps[0].image->levelCount == 1, "a preloaded map with max LOD 0 binds its single level");
+}
+
+// Preloaded mip chains. Layout evidence (the BP 0x60-0x63 writes of the game's lit windows, mapwindow.tpl image 0, a 256x128 CMPR
+// texture bound with even line 0x5123 and odd line 0x33DE): one load per level, BP 0x61 (the destination) / 0x62 =
+// 0x5123/0x33DE, 0x33DE/0x5323, 0x5323/0x345E, 0x345E/0x5343 for levels 0-3 of 512, 128, 32 and 8 lines. So levels 0 and 2 lie
+// one after the other from the even offset (0x5123 + 512 = 0x5323) and levels 1 and 3 from the odd one (0x33DE + 128 = 0x345E).
+// The tests repeat that with 16x16 textures: levels of 16x16, 8x8, 4x4 and 2x2 take 4, 1, 1 and 1 lines in I4 and in CMPR.
+constexpr uint32_t kMipRam = 0x4000;
+constexpr uint32_t kMipLines[4] = {4, 1, 1, 1};
+
+// One load per level as traced: the destination of level l goes to 0x61 and the other offset's next free line to 0x62.
+Stream preloadChain(uint32_t ram, uint32_t evenLine, uint32_t oddLine, uint32_t tileType) {
+    Stream s;
+    uint32_t next[2] = {evenLine, oddLine};
+    for (int l = 0; l < 4; ++l) {
+        s.bp(0x60, ram >> 5).bp(0x61, next[l & 1]).bp(0x62, next[(l & 1) ^ 1]).bp(0x63, kMipLines[l] | tileType << 15);
+        next[l & 1] += kMipLines[l];
+        ram += kMipLines[l] * 32;
+    }
+    return s;
+}
+// A triangle with map 0 = a preloaded 16x16 texture, filter lin_mip_lin (hardware 6), max LOD 3.
+Stream bindMipMap(uint32_t fmt, uint32_t evenLine, uint32_t oddLine) {
+    Stream s = base2d();
+    s.bp(0x28, 0x40).bp(0x88, 15u | 15u << 10 | fmt << 20).bp(0x94, kMipRam >> 5).bp(0x8C, 0x200000 | evenLine).bp(0x90, oddLine).bp(0x80, 6u << 5).bp(0x84, 48u << 8).bp(0x98, 0);
+    s.cp(0x50, 1u << 9).cp(0x70, 3u << 1);
+    s.drawHdr(0x90, 3);
+    for (int i = 0; i < 3; ++i) s.u16(uint16_t(i)).u16(0);
+    return s;
+}
+// First texel of each level.
+bool levelsAre(const std::shared_ptr<const Texture>& t, const uint32_t (&want)[4]) {
+    if (!t || t->levelCount != 4) return false;
+    for (int l = 0; l < 4; ++l)
+        if (t->rgba[t->levels[l].offsetTexels] != want[l]) return false;
+    return true;
+}
+
+void testPreloadedMips() {
+    {   // I4: a byte 0x11 is two texels of value 1 (expanded 0x11 in all four channels).
+        Rig r;
+        uint8_t* ram = r.mem.bytes.data() + kMipRam;
+        const uint8_t level0Tiles[4] = {0x11, 0x55, 0x66, 0x77};                // the four 8x8 tiles of level 0, row by row
+        for (int i = 0; i < 4; ++i) std::memset(ram + i * 32, level0Tiles[i], 32);
+        std::memset(ram + 128, 0x22, 32);                                       // level 1
+        std::memset(ram + 160, 0x33, 32);                                       // level 2
+        std::memset(ram + 192, 0x44, 32);                                       // level 3
+        r.feed(preloadChain(kMipRam, 0x100, 0x4000, 1));
+        std::memset(r.mem.bytes.data() + 0x8000, 0x99, 32);                     // a second level 1, loaded at another odd line
+        Stream other;
+        other.bp(0x60, 0x8000 >> 5).bp(0x61, 0x6000).bp(0x62, 0x100).bp(0x63, 1u | 1u << 15);
+        r.feed(other);
+        std::memset(ram, 0xFF, 7 * 32);                                         // the RAM copy changes after the preload
+        r.feed(bindMipMap(0, 0x100, 0x4000));
+        auto t = r.rec.draws.back().state.maps[0].image;
+        check(levelsAre(t, {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u}), "preloaded I4 mips: even levels from the even offset, odd levels from the odd offset, not from RAM");
+        check(t && t->rgba[8] == 0x55555555u && t->rgba[8 * 16] == 0x66666666u && t->rgba[8 * 16 + 8] == 0x77777777u, "preloaded I4 mips: the four tiles of level 0 follow each other");
+        // Same even offset, other odd offset (level 3 then comes from line 0x6001, never loaded: 0): a different image.
+        r.feed(bindMipMap(0, 0x100, 0x6000));
+        auto u = r.rec.draws.back().state.maps[0].image;
+        check(t && u && u->key != t->key && levelsAre(u, {0x11111111u, 0x99999999u, 0x33333333u, 0u}), "the odd offset is part of a preloaded texture's identity");
+    }
+    {   // CMPR: every sub-block has colour 0 = c, colour 1 = 0 and all indices 0, so the level is solid c (RGB565).
+        Rig r;
+        uint8_t* ram = r.mem.bytes.data() + kMipRam;
+        auto solid = [&](uint32_t at, uint32_t lines, uint16_t c) {
+            for (uint32_t b = 0; b < lines * 4; ++b) r.mem.put16(at + b * 8, c);
+        };
+        solid(kMipRam, 4, 0xF800);                                              // level 0 red
+        solid(kMipRam + 128, 1, 0x07E0);                                        // level 1 green
+        solid(kMipRam + 160, 1, 0x001F);                                        // level 2 blue
+        solid(kMipRam + 192, 1, 0xFFFF);                                        // level 3 white
+        r.feed(preloadChain(kMipRam, 0x5123, 0x33DE, 0));
+        std::memset(ram, 0, 7 * 32);
+        r.feed(bindMipMap(14, 0x5123, 0x33DE));
+        check(levelsAre(r.rec.draws.back().state.maps[0].image, {0xFF0000FFu, 0xFF00FF00u, 0xFFFF0000u, 0xFFFFFFFFu}), "preloaded CMPR mips are gathered from both offsets");
+    }
+    // A level beyond the 1 MiB (0x8000 lines) texture memory fails loudly, for either offset: level 2 after a level 0 that ends at
+    // the last line, level 3 after a level 1 on the last line. The levels that fit are loaded first.
+    const uint32_t beyond[2][2] = {{0x7FFC, 0x100}, {0x100, 0x7FFF}};
+    for (const auto& at : beyond) {
+        Rig r;
+        Stream pre;
+        pre.bp(0x60, kMipRam >> 5).bp(0x61, at[0]).bp(0x62, at[1]).bp(0x63, 4u | 1u << 15);
+        pre.bp(0x60, kMipRam >> 5).bp(0x61, at[1]).bp(0x62, at[0]).bp(0x63, 1u | 1u << 15);
+        r.feed(pre);
+        std::string msg;
+        check(r.feedFails(bindMipMap(0, at[0], at[1]), &msg) && msg.find("beyond texture memory") != std::string::npos, "a preloaded mip level beyond texture memory fails loudly");
+    }
+    {   // RGBA8 with mips: the layout is not modelled.
+        Rig r;
+        std::string msg;
+        check(r.feedFails(bindMipMap(6, 0x100, 0x4000), &msg) && msg.find("preloaded RGBA8 texture with a mip chain") != std::string::npos, "a preloaded RGBA8 mip chain fails loudly");
+    }
 }
 
 void testEfbCopies() {
@@ -745,8 +851,10 @@ int main() {
     testVertexFormats();
     testTexGenAndLighting();
     testBlendAndTev();
+    testFogConstants();
     testTextureFormats();
     testTexturePreload();
+    testPreloadedMips();
     testEfbCopies();
     testBatchPathEqualsScalar();
     testPerspectiveObjectAndDarkLight();

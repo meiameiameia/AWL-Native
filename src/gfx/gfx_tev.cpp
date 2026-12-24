@@ -239,8 +239,8 @@ HlslResult generatePixelShader(const PixelShaderKey& key) {
 
     // Fog (GX_SetFog): perspective ze = a / (b - z), orthographic ze = a * z, with z the screen depth in [0, 1]; f = clamp(ze - c, 0, 1), then
     // the type's curve, and the colour moves towards the fog colour by that amount. fogParam = (a, b, c), fogColor in 0..1.
-    // Orthographic: the game's own GXSetFog (main.dol 0x801D1978, projection bit set) stores a = (far - near) / (end - start),
-    // c = (start - near) / (end - start) and zeroes b (FOG_PARAM_1) and the exponent shift, so ze - c = (d - start) / (end - start) for the
+    // Orthographic: the game's own GXSetFog (main.dol 0x801D1978, projection bit set) stores a = (far - near) / (end - start) and
+    // c = (start - near) / (end - start); b and the exponent shift are not part of the formula, so ze - c = (d - start) / (end - start) for the
     // eye depth d = near + z * (far - near): linear between start and end. The perspective branch of the same function builds
     // a = far*near / ((far-near)*(end-start)), b = far / (far-near), c = start / (end-start).
     if (key.fogType != 0) {

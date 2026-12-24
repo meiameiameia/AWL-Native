@@ -100,7 +100,7 @@ private:
     // ---- gx_texture.cpp: texture decoding and cache ----
     struct TexRequest {
         uint32_t addr, width, height, format, levels, tlutOffset, tlutFormat;   // addr bit 31: the bytes come from TMEM (a preloaded texture), the low bits are the TMEM byte offset
-        uint32_t tmemOdd = 0;   // preloaded RGBA8: byte offset of the odd bank (the GB lines)
+        uint32_t tmemOdd = 0;   // preloaded: the odd byte offset (RGBA8: the GB lines; other formats: mip levels 1, 3, ...)
     };
     std::shared_ptr<const Texture> loadTexture(const TexRequest& req);
     void tlutLoad();

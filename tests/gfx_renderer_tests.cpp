@@ -279,7 +279,7 @@ int main() {
     }
 
     // 5b1. Orthographic fog (FOG_PARAM_3 projection bit): ze = a * z with z the screen depth in [0, 1]. The game's GXSetFog (main.dol
-    //      0x801D1978) stores a = (far-near)/(end-start), c = (start-near)/(end-start), b = 0. For GX_SetFog(ortho, start 20, end 60, near 0,
+    //      0x801D1978) stores a = (far-near)/(end-start), c = (start-near)/(end-start); b plays no part. For GX_SetFog(ortho, start 20, end 60, near 0,
     //      far 100): a = 100/40 = 2.5, c = 20/40 = 0.5. Eye depth d = 100 z, f = ze - c = (d - 20) / 40. Quads at z/w = -0.8, -0.6, -0.4
     //      are depth 0.2, 0.4, 0.6 (d = 20, 40, 60): f = 0 (start), 0.5 (middle), 1 (end). Linear amount f; fog colour black.
     {
