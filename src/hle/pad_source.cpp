@@ -1,7 +1,12 @@
 #include "pad_source.h"
 
 #include <windows.h>
+#include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <utility>
 #include <vector>
 #include <Xinput.h>
 
@@ -13,37 +18,83 @@ namespace {
 PadProvider g_provider = nullptr;
 void* g_providerUser = nullptr;
 
-// AWL_PAD_SCRIPT (debug, headless Neutral mode only): "from-to=HEXBUTTONS[,stickX,stickY];..." sets channel 0 for the PADRead calls
-// numbered from..to (1-based, one call per game main-loop pass). Used to check which controller bits a menu reads without a window.
-struct ScriptStep { uint32_t from, to; uint16_t buttons; int8_t sx, sy; };
-const std::vector<ScriptStep>& padScript() {
-    static const std::vector<ScriptStep> steps = [] {
-        std::vector<ScriptStep> v;
-        const char* env = std::getenv("AWL_PAD_SCRIPT");
-        if (!env) return v;
-        const char* p = env;
-        while (*p) {
-            ScriptStep s = {0, 0, 0, 0, 0};
-            char* end = nullptr;
-            s.from = static_cast<uint32_t>(std::strtoul(p, &end, 10));
-            if (*end != '-') break;
-            s.to = static_cast<uint32_t>(std::strtoul(end + 1, &end, 10));
-            if (*end != '=') break;
-            s.buttons = static_cast<uint16_t>(std::strtoul(end + 1, &end, 16));
-            if (*end == ',') { s.sx = static_cast<int8_t>(std::strtol(end + 1, &end, 10)); if (*end == ',') s.sy = static_cast<int8_t>(std::strtol(end + 1, &end, 10)); }
-            v.push_back(s);
-            if (*end != ';') break;
-            p = end + 1;
-        }
-        return v;
-    }();
-    return steps;
+std::vector<PadStep> g_script;
+bool g_scriptLoaded = false;
+
+// One decimal or hexadecimal number at p, within [lo, hi]; p moves past it.
+bool number(const char*& p, int base, long long lo, long long hi, long long& out) {
+    const bool negative = *p == '-' && lo < 0;
+    if (negative) ++p;
+    const char* first = p;
+    long long v = 0;
+    for (;; ++p) {
+        int d = -1;
+        if (*p >= '0' && *p <= '9') d = *p - '0';
+        else if (base == 16 && *p >= 'a' && *p <= 'f') d = *p - 'a' + 10;
+        else if (base == 16 && *p >= 'A' && *p <= 'F') d = *p - 'A' + 10;
+        if (d < 0) break;
+        v = v * base + d;
+        if (v > 0xFFFFFFFFll) return false;
+    }
+    if (p == first) return false;
+    out = negative ? -v : v;
+    return out >= lo && out <= hi;
 }
 }  // namespace
 
 void setPadProvider(PadProvider fn, void* user) {
     g_provider = fn;
     g_providerUser = user;
+}
+
+bool parsePadScript(const std::string& text, std::vector<PadStep>& out, std::string& err) {
+    std::vector<PadStep> steps;
+    const char* const begin = text.c_str();
+    const char* p = begin;
+    const auto space = [&p] { while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p; };
+    const auto take = [&p](char c) { if (*p != c) return false; ++p; return true; };
+    for (space(); p != begin + text.size(); space()) {
+        const char* const step = p;
+        long long from = 0, to = 0, buttons = 0, sx = 0, sy = 0;
+        bool ok = number(p, 10, 1, 0xFFFFFFFFll, from) && take('-') && number(p, 10, from, 0xFFFFFFFFll, to) && take('=') &&
+                  number(p, 16, 0, 0xFFFF, buttons);
+        if (ok && take(',')) {
+            ok = number(p, 10, -128, 127, sx);
+            if (ok && take(',')) ok = number(p, 10, -128, 127, sy);
+        }
+        space();
+        if (!ok || (p != begin + text.size() && !take(';'))) {
+            err = "malformed pad script at character " + std::to_string(step - begin + 1) + " (expected from-to=HEX[,x[,y]];...)";
+            return false;
+        }
+        steps.push_back({static_cast<uint32_t>(from), static_cast<uint32_t>(to), static_cast<uint16_t>(buttons),
+                         static_cast<int8_t>(sx), static_cast<int8_t>(sy)});
+    }
+    out = std::move(steps);
+    return true;
+}
+
+std::string formatPadScript(const std::vector<PadStep>& steps) {
+    std::string text;
+    char one[64];
+    for (const PadStep& s : steps) {
+        std::snprintf(one, sizeof one, "%u-%u=%04X,%d,%d;", s.from, s.to, s.buttons, s.sx, s.sy);
+        text += one;
+    }
+    return text;
+}
+
+bool loadPadScript(const char* value, std::string& err) {
+    g_scriptLoaded = true;
+    g_script.clear();
+    if (!value) return true;
+    std::string text = value;
+    if (!text.empty() && text[0] == '@') {
+        std::ifstream in(text.substr(1), std::ios::binary);
+        if (!in) { err = "cannot read the pad script file " + text.substr(1); return false; }
+        text.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    }
+    return parsePadScript(text, g_script, err);
 }
 
 PadReading readPad(PadMode mode) {
@@ -53,7 +104,11 @@ PadReading readPad(PadMode mode) {
         out.connected = true;
         static uint32_t call = 0;
         ++call;
-        for (const ScriptStep& s : padScript())
+        if (!g_scriptLoaded) {   // hosts load it at start and refuse a bad one; anything else gets no input from it
+            std::string err;
+            if (!loadPadScript(std::getenv("AWL_PAD_SCRIPT"), err)) std::fprintf(stderr, "AWL_PAD_SCRIPT: %s\n", err.c_str());
+        }
+        for (const PadStep& s : g_script)
             if (call >= s.from && call <= s.to) { out.buttons = s.buttons; out.stickX = s.sx; out.stickY = s.sy; }
         return out;
     }

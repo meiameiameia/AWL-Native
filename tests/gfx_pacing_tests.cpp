@@ -114,6 +114,21 @@ static void testDisplayLine() {
     CHECK(pz.size() == 2 && pz[0] == "PAUSED" && pz[1].find("CLICK THIS WINDOW") != std::string::npos);
 }
 
+// Test control (WindowOptions::noFocus): the window runs without the focus and its keyboard and controller do not play.
+// Without the option both stay as before: focus loss and minimizing pause, the window's input feeds the pad.
+static void testTestControlWindow() {
+    const WindowOptions normal;
+    WindowOptions control;
+    control.noFocus = true;
+    CHECK(!windowPauses(normal, true, false) && windowPauses(normal, false, false) && windowPauses(normal, true, true) && windowPauses(normal, false, true));
+    CHECK(!windowPauses(control, true, false) && !windowPauses(control, false, false));
+    CHECK(windowPauses(control, true, true) && windowPauses(control, false, true));   // minimized still pauses
+    CHECK(windowInputFeedsPad(normal) && !windowInputFeedsPad(control));
+    const std::vector<std::string> marked = overlayLines(100, 144, true), plain = overlayLines(100, 144);
+    CHECK(marked.size() == plain.size() + 1 && marked[0].find("TEST CONTROL") == 0);
+    CHECK(std::vector<std::string>(marked.begin() + 1, marked.end()) == plain);
+}
+
 static void testOverlay() {
     // text: speed first, a slow-game note below 95%, the controls from the brief
     const std::vector<std::string> slow = overlayLines(31);
@@ -208,6 +223,7 @@ int main() {
     testOnTimeLateAndReanchor();
     testPauseResume();
     testSpeedMeter();
+    testTestControlWindow();
     testOverlay();
     testDisplayLine();
     testPausedImage();

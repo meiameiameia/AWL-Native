@@ -3,7 +3,7 @@
 //   awl-host --dol rom/main.dol [--disc disc] [--trace build/boot-trace.log] [--retraces N] [--limit N] [--pad neutral|xinput]
 //            [--calls DEPTH] [--dump-boot FILE] [--dump-mem FILE] [--realtime]
 //            [--window] [--realtime-pace] [--capture-frames N DIR [--capture-from F [--capture-every K]]] [--gfx-warp] [--no-copy-filter]
-//            [--bench RETRACE] [--memcard FILE|none]
+//            [--bench RETRACE] [--memcard FILE|none] [--test-control DIR]
 // --memcard FILE: the raw memory card image in slot A (default saves/memcard_a.raw; a missing file is created blank, 2 MiB, 251 blocks;
 // an existing one is only changed by the game's own writes); --memcard none = no card (the game reports "No Memory Card inserted").
 // --bench RETRACE: speed measurement without a window: the DX11 device and renderer run offscreen (no pacing, no capture files) and at the end
@@ -15,6 +15,8 @@
 // is given; --realtime-pace sleeps so guest retraces happen at 59.94 Hz of wall time (implied by --window; it never changes what the guest
 // computes); --capture-frames N DIR writes BMPs of the first N presented frames (headless or windowed; DIR belongs under build/);
 // --gfx-warp forces the software Direct3D device. In window mode the keyboard and XInput controller 0 feed PADRead while the window has focus. Without these options the host is the deterministic console host.
+// --test-control DIR (test tool, needs --memcard): input comes from command files in DIR, and the run reports there and lasts
+// until "quit" or the window is closed. A window opens without the focus and keeps running without it (test_control.h).
 // Test tool, off unless set: AWL_DEBUG_WEATHER=<0-5>@<frame> sets the game's weather once at that presented frame (debug_weather.h).
 #include <algorithm>
 #include <cstdio>
@@ -32,6 +34,7 @@
 #include "image.h"
 #include "memcard.h"
 #include "pad_source.h"
+#include "test_control.h"
 #ifdef AWL_HAVE_GFX
 #include "gfx/gfx_output.h"
 #include "gfx/gfx_renderer.h"
@@ -124,6 +127,8 @@ int main(int argc, char** argv) {
     uint32_t captureFrames = 0, captureFrom = 0, captureEvery = 1;
     std::string captureDir;
     cfg.memcardPath = "saves/memcard_a.raw";
+    bool optTestControl = false;
+    TestControlStart testStart;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--dol" && i + 1 < argc) dolPath = argv[++i];
@@ -132,7 +137,8 @@ int main(int argc, char** argv) {
         else if (a == "--pad" && i + 1 < argc) { const std::string v = argv[++i]; cfg.padXInput = v == "xinput"; if (v != "xinput" && v != "neutral") { std::fprintf(stderr, "--pad takes neutral or xinput\n"); return 2; } }
         else if (a == "--retraces" && i + 1 < argc) { cfg.mainLoopRetraces = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0)); retracesGiven = true; }
         else if (a == "--limit" && i + 1 < argc) { limit = std::strtoull(argv[++i], nullptr, 0); limitGiven = true; }
-        else if (a == "--memcard" && i + 1 < argc) { cfg.memcardPath = argv[++i]; if (cfg.memcardPath == "none") cfg.memcardPath.clear(); }
+        else if (a == "--memcard" && i + 1 < argc) { cfg.memcardPath = argv[++i]; testStart.memcard = cfg.memcardPath; testStart.memcardGiven = true; if (cfg.memcardPath == "none") cfg.memcardPath.clear(); }
+        else if (a == "--test-control") { optTestControl = true; if (i + 1 < argc && argv[i + 1][0] != '-') testStart.dir = argv[++i]; }
         else if (a == "--no-idle-skip") cfg.idleSkip = false;      // execute the scheduler idle spin instead of fast-forwarding it (same result, slower)
         else if (a == "--window") optWindow = true;
         else if (a == "--bench" && i + 1 < argc) { optBench = true; benchFrom = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0)); }
@@ -149,11 +155,19 @@ int main(int argc, char** argv) {
     }
     if (limit == 0) limit = ~0ull;
     if (optBench && (optWindow || optPace || captureFrames != 0)) { std::fprintf(stderr, "--bench cannot be combined with --window, --realtime-pace or --capture-frames\n"); return 2; }
-    const bool useVideo = optWindow || optPace || captureFrames != 0 || optBench;
+    std::string err;
+    if (optTestControl) {   // refused before anything is opened: the owner's card is never touched by it
+        testStart.padXInput = cfg.padXInput;
+        testStart.padScript = std::getenv("AWL_PAD_SCRIPT") != nullptr;
+        testStart.bench = optBench;
+        if (!checkTestControlStart(testStart, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
+    }
+    if (!loadPadScript(std::getenv("AWL_PAD_SCRIPT"), err)) { std::fprintf(stderr, "AWL_PAD_SCRIPT: %s\n", err.c_str()); return 2; }
+    const bool useVideo = optWindow || optPace || captureFrames != 0 || optBench || optTestControl;
 #ifndef AWL_HAVE_GFX
     if (useVideo) { std::fprintf(stderr, "this build has no video support (awl_gfx)\n"); return 2; }
 #endif
-    if (optWindow) {   // a window runs until it is closed, not until the main-loop criterion
+    if (optWindow || optTestControl) {   // a window or a test control runs until it is ended, not until the main-loop criterion
         if (!retracesGiven) cfg.mainLoopRetraces = ~0u;
         if (!limitGiven) limit = ~0ull;
     }
@@ -164,11 +178,11 @@ int main(int argc, char** argv) {
     }
     if (dolPath.empty()) {
         std::fprintf(stderr, "usage: awl-host --dol <main.dol> [--disc disc] [--trace file] [--retraces N] [--limit N] [--pad neutral|xinput]\n"
-                             "                [--calls DEPTH] [--dump-boot FILE] [--dump-mem FILE] [--realtime] [--bench RETRACE] [--memcard FILE|none]\n");
+                             "                [--calls DEPTH] [--dump-boot FILE] [--dump-mem FILE] [--realtime] [--bench RETRACE] [--memcard FILE|none]\n"
+                             "                [--test-control DIR]\n");
         return 2;
     }
     recomp::DolImage dol;
-    std::string err;
     if (!cfg.memcardPath.empty() && !memcardPrepare(cfg.memcardPath, err)) {   // creates a missing image, never touches an existing one
         std::fprintf(stderr, "memory card: %s\n(use --memcard none to run without a card)\n", err.c_str());
         return 2;
@@ -201,6 +215,7 @@ int main(int argc, char** argv) {
     std::unique_ptr<gfx::Renderer> renderer;
     std::unique_ptr<gfx::RendererSource> rendererSource;
     std::unique_ptr<RendererEfb> rendererEfb;
+    std::unique_ptr<TestControl> testControl;
     if (useVideo) {
         gfx::OutputOptions go;
         go.window = optWindow;
@@ -212,10 +227,15 @@ int main(int argc, char** argv) {
         go.forceWarp = optWarp;
         go.bench = optBench;
         go.benchFrom = benchFrom;
+        go.offscreen = optTestControl;
+        if (optTestControl) {
+            go.windowOptions.noFocus = true;
+            go.onPause = [&testControl](bool paused) { if (testControl) testControl->onPause(paused); };
+        }
         video = std::make_unique<gfx::VideoOutput>();
         if (!video->init(go, err)) {
             std::fprintf(stderr, "video: %s\n", err.c_str());
-            if (optWindow) gfx::showMessageBox("awl-host cannot open the window", "Video start-up failed:\n\n" + err);
+            if (optWindow && !optTestControl) gfx::showMessageBox("awl-host cannot open the window", "Video start-up failed:\n\n" + err);
             return 1;
         }
         std::printf("awl-host: video %s%s%s, Direct3D device %s%s\n", optWindow ? "window" : "headless", optPace || optWindow ? " paced at 59.94 Hz" : "",
@@ -226,7 +246,7 @@ int main(int argc, char** argv) {
             renderer = std::make_unique<gfx::Renderer>();
             if (!renderer->init(v->device(), err)) {
                 std::fprintf(stderr, "renderer: %s\n", err.c_str());
-                if (optWindow) gfx::showMessageBox("awl-host cannot start the renderer", "Renderer start-up failed:\n\n" + err);
+                if (optWindow && !optTestControl) gfx::showMessageBox("awl-host cannot start the renderer", "Renderer start-up failed:\n\n" + err);
                 return 1;
             }
             if (const char* occ = std::getenv("AWL_GFX_OCCLUSION")) { unsigned a = 0, b = 0; if (std::sscanf(occ, "%u,%u", &a, &b) == 2) renderer->setOcclusionDebug(a, b); }
@@ -268,6 +288,28 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::printf("awl-host: %u recompiled functions, entry 0x%08X, trace %s\n", machine.functionCount, dol.entry, tracePath.c_str());
+
+#ifdef AWL_HAVE_GFX
+    if (optTestControl) {   // the only source of input: the window's keyboard and controller are not read
+        TestControl::Setup setup;
+        setup.dir = testStart.dir;
+        setup.discDir = cfg.discDir;
+        setup.window = optWindow;
+        setup.mem = mem.data();
+        setup.r13 = &ctx->r[13];
+        gfx::VideoOutput* v = video.get();
+        setup.presented = [v] { return v->presented(); };
+        setup.speedPercent = [v] { return v->speedPercent(); };
+        setup.requestShot = [v](const std::string& path) { v->requestShot(path); };
+        setup.shotFrame = [v] { return v->shotFrame(); };
+        setup.quit = [&plat] { plat.requestExit("test control quit"); };
+        testControl = std::make_unique<TestControl>(std::move(setup));
+        setPadProvider(&TestControl::provide, testControl.get());
+        std::printf("awl-host: test control in %s%s\n", testStart.dir.c_str(),
+                    optWindow ? ", window without focus" : ", the game waits for commands");
+        std::fflush(stdout);
+    }
+#endif
 
     uint64_t presentedFrames = 0;       // retraces that show a new framebuffer: the numbering of --capture-frames
     if (debugWeather.frame) {
@@ -313,13 +355,19 @@ int main(int argc, char** argv) {
     } else if (!plat.exitReason().empty()) {
         std::printf("\nEXIT: %s after %llu instructions\n", plat.exitReason().c_str(), static_cast<unsigned long long>(machine.icount));
         trace().line("EXIT %s icount=%llu", plat.exitReason().c_str(), static_cast<unsigned long long>(machine.icount));
-        rc = plat.exitReason() == "main loop reached" || plat.exitReason() == "window closed" ? 0 : 4;
+        rc = plat.exitReason() == "main loop reached" || plat.exitReason() == "window closed" || plat.exitReason() == "test control quit" ? 0 : 4;
     } else if (ok) {
         std::printf("\nentry function returned after %llu instructions\n", static_cast<unsigned long long>(machine.icount));
     }
 #ifdef AWL_HAVE_GFX
+    if (testControl) {
+        const std::string how = r.stopped ? std::string("STOP: ") + kindName(r.stop.kind) + ": " + r.stop.what
+                                : !plat.exitReason().empty() ? plat.exitReason() : "the game's entry function returned";
+        testControl->finish(how);
+    }
     // Window mode: anything but the owner closing the window gets a message box with the reason (the window would just vanish otherwise).
-    if (video && optWindow && (r.stopped || (plat.exitReason() != "window closed" && plat.exitReason() != "main loop reached"))) {
+    // Not with test control: a box would take the focus and hold the run; the reason is in state.txt and on the console.
+    if (video && optWindow && !optTestControl && (r.stopped || (plat.exitReason() != "window closed" && plat.exitReason() != "main loop reached"))) {
         std::string text;
         if (r.stopped) {
             char where[128];

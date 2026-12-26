@@ -56,8 +56,9 @@ std::string displayLine(int hz) {
     return head + "GAME FRAMES SHOWN FOR " + std::to_string(whole) + " OR " + std::to_string(whole + 1) + " REFRESHES";
 }
 
-std::vector<std::string> overlayLines(int speedPercent, int displayHz) {
+std::vector<std::string> overlayLines(int speedPercent, int displayHz, bool testControl) {
     std::vector<std::string> l;
+    if (testControl) l.push_back("TEST CONTROL - KEYBOARD AND CONTROLLER DO NOT PLAY");
     if (speedPercent < 0) l.push_back("SPEED: MEASURING...");
     else if (speedPercent < 95) l.push_back("SPEED " + std::to_string(speedPercent) + "% OF REAL TIME - SLOWER THAN THE ORIGINAL (EXPECTED FOR NOW)");
     else l.push_back("SPEED " + std::to_string(speedPercent) + "% OF REAL TIME");

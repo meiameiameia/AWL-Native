@@ -3,6 +3,7 @@
 // nothing here depends on the platform runtime, so it is testable with fake frames.
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -49,8 +50,14 @@ struct OutputOptions {
     bool forceWarp = false;         // software device for byte-reproducible captures on any machine
     bool bench = false;             // speed measurement: device and renderer offscreen, no window, no pacing, no capture files
     uint32_t benchFrom = 0;         // retrace number (1-based) the measurement starts at
-    WindowOptions windowOptions;
+    bool offscreen = false;         // device and renderer without a window or captures (test control without a window)
+    std::function<void(bool paused)> onPause;   // window: the game stopped (focus lost or minimized) or goes on
+    WindowOptions windowOptions;    // noFocus (test control): runs without the focus, and the window's input is ignored
 };
+
+// The window's decisions that test control (WindowOptions::noFocus) changes. Pure, so they are tested without a window.
+bool windowPauses(const WindowOptions& window, bool focused, bool minimized);
+bool windowInputFeedsPad(const WindowOptions& window);
 
 // The picture shown while the game is paused: `last` dimmed to half brightness with "PAUSED" and "CLICK THIS WINDOW TO CONTINUE" panels
 // centred on it (a black 640 x 448 picture when there is no last picture yet).
@@ -67,8 +74,14 @@ public:
     // Called at every guest retrace, with the frame the VI latched since the previous retrace (null if none).
     RetraceAction onRetrace(const FrameDesc* frame);
 
-    // Controller state for the PAD replacement (window mode only; null otherwise).
-    WindowInput* input() { return window_ ? &input_ : nullptr; }
+    // Controller state for the PAD replacement (window mode only; null otherwise, and when the window's input is ignored).
+    WindowInput* input() { return window_ && windowInputFeedsPad(opts_.windowOptions) ? &input_ : nullptr; }
+
+    // Writes the next presented picture, without the help text, to a BMP (test control). shotFrame(): -2 until then,
+    // -1 if it could not be written, else the presented index of the picture.
+    void requestShot(const std::string& path) { shotPath_ = path; shotFrame_ = -2; }
+    long long shotFrame() const { return shotFrame_; }
+    int speedPercent() const { return speedPercent_; }   // the last reading, -1 while unknown
 
     uint64_t presented() const { return presented_; }
     uint64_t captured() const { return captured_; }
@@ -108,6 +121,8 @@ private:
     RetracePacer pacer_{hostClockFrequency()};
     SpeedMeter speed_{hostClockFrequency()};
     int speedPercent_ = -1;      // last speed reading (-1 = none yet)
+    std::string shotPath_;       // a picture is asked for
+    long long shotFrame_ = -2;
     bool overlay_ = true;        // help text over the picture (F1)
     bool f1Down_ = false;
     DiagnosticSource diagnostic_;

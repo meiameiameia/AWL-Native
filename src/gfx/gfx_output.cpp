@@ -23,6 +23,30 @@ VideoOutput::~VideoOutput() {
     if (timerPeriod_) timeEndPeriod(1);
 }
 
+bool windowPauses(const WindowOptions& window, bool focused, bool minimized) {
+    return minimized || (!focused && !window.noFocus);
+}
+
+bool windowInputFeedsPad(const WindowOptions& window) { return !window.noFocus; }
+
+namespace {
+// Without the focus, a window Windows considers covered may get a coarse timer (the pacer's sleeps would overshoot) and
+// reduced processor speed. Ask for neither; only this process is affected, and only while it runs.
+void keepBackgroundPace() {
+#ifdef PROCESS_POWER_THROTTLING_CURRENT_VERSION
+    PROCESS_POWER_THROTTLING_STATE state = {};
+    state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+#ifdef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+    state.ControlMask |= PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+#endif
+    state.StateMask = 0;
+    if (!SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof state))
+        std::printf("awl-host: the background-speed request was refused (error %lu)\n", GetLastError());
+#endif
+}
+}  // namespace
+
 bool VideoOutput::init(const OutputOptions& opts, std::string& err) {
     opts_ = opts;
     if (opts_.window) opts_.pace = true;
@@ -33,7 +57,7 @@ bool VideoOutput::init(const OutputOptions& opts, std::string& err) {
         if (ec) { err = "cannot create " + opts_.captureDir + ": " + ec.message(); return false; }
     }
     if (opts_.pace && !timerPeriod_) { timeBeginPeriod(1); timerPeriod_ = true; }   // 1 ms sleep granularity for the pacer
-    if (opts_.window || opts_.captureFrames || opts_.bench) {
+    if (opts_.window || opts_.captureFrames || opts_.bench || opts_.offscreen) {
         DeviceOptions d;
         d.forceWarp = opts_.forceWarp;
         if (!device_.create(d, err)) return false;
@@ -52,7 +76,7 @@ bool VideoOutput::init(const OutputOptions& opts, std::string& err) {
                 f1Down_ = down;
                 return;
             }
-            input_.onKey(vk, down);
+            if (windowInputFeedsPad(opts_.windowOptions)) input_.onKey(vk, down);
         };
         window_->onFocus = [this](bool f) {
             if (!f) f1Down_ = false;   // a key-up that happens while unfocused is never seen
@@ -61,6 +85,7 @@ bool VideoOutput::init(const OutputOptions& opts, std::string& err) {
         window_->setTitle(windowTitle(opts_.windowOptions.title, -1));
         std::printf("awl-host: display refresh rate %d Hz\n", window_->refreshHz());
         input_.setFocus(window_->focused());
+        if (opts_.windowOptions.noFocus) keepBackgroundPace();
     }
     return true;
 }
@@ -86,6 +111,14 @@ void VideoOutput::waitUntil(int64_t deadline) {
 
 bool VideoOutput::presentImage(const Image& img, const Image* shown) {
     if (window_ && !window_->present(shown ? *shown : img, error_)) return false;
+    if (!shotPath_.empty()) {   // a picture that cannot be written fails that command, not the run
+        Image readback;
+        std::string why;
+        const bool written = renderOffscreen(img, readback, why) && writeBmp(shotPath_, readback, why);
+        if (!written) std::fprintf(stderr, "video output: shot: %s\n", why.c_str());
+        shotFrame_ = written ? static_cast<long long>(presented_) : -1;
+        shotPath_.clear();
+    }
     if (captured_ < opts_.captureFrames && presented_ >= opts_.captureFrom && (presented_ - opts_.captureFrom) % std::max<uint32_t>(1, opts_.captureEvery) == 0) {
         Image readback;
         if (!renderOffscreen(img, readback, error_)) return false;
@@ -153,7 +186,7 @@ RetraceAction VideoOutput::onRetrace(const FrameDesc* frame) {
     if (window_) {
         window_->pump();
         if (window_->closeRequested()) return RetraceAction::Quit;
-        if (!window_->focused() || window_->minimized()) {
+        if (windowPauses(opts_.windowOptions, window_->focused(), window_->minimized())) {
             // Focus loss pauses the game: the guest does not run, the pacer restarts on return (no catch-up burst), input is cleared.
             pacer_.pause();
             input_.clear();
@@ -162,7 +195,8 @@ RetraceAction VideoOutput::onRetrace(const FrameDesc* frame) {
                 std::fprintf(stderr, "video output: %s\n", error_.c_str());
                 return RetraceAction::Quit;
             }
-            while ((!window_->focused() || window_->minimized()) && !window_->closeRequested()) {
+            if (opts_.onPause) opts_.onPause(true);
+            while (windowPauses(opts_.windowOptions, window_->focused(), window_->minimized()) && !window_->closeRequested()) {
                 window_->pump();
                 if (!window_->minimized() && window_->needsRedraw() && !presentPaused()) {
                     std::fprintf(stderr, "video output: %s\n", error_.c_str());
@@ -171,6 +205,7 @@ RetraceAction VideoOutput::onRetrace(const FrameDesc* frame) {
                 Sleep(20);
             }
             if (window_->closeRequested()) return RetraceAction::Quit;
+            if (opts_.onPause) opts_.onPause(false);
             input_.setFocus(true);
             pacer_.resume(hostClockNow());
             speed_.reset();
@@ -180,7 +215,7 @@ RetraceAction VideoOutput::onRetrace(const FrameDesc* frame) {
     }
     // The picture is made before the pacer waits, so the wait absorbs the work and the present happens right at the due time.
     Image img, shown;
-    const bool haveFrame = frame && (window_ || opts_.captureFrames);
+    const bool haveFrame = frame && (window_ || opts_.captureFrames || !shotPath_.empty());
     if (haveFrame) {
         if (!source_->produce(*frame, img, error_)) {
             std::fprintf(stderr, "video output: %s\n", error_.c_str());
@@ -188,7 +223,8 @@ RetraceAction VideoOutput::onRetrace(const FrameDesc* frame) {
         }
         if (window_ && overlay_) {   // the help text goes onto a copy: captures and the renderer's own image stay clean
             shown = img;
-            drawTextPanel(shown, 4, 4, std::max<uint32_t>(1, shown.width / 640), overlayLines(speedPercent_, window_->refreshHz()));
+            drawTextPanel(shown, 4, 4, std::max<uint32_t>(1, shown.width / 640),
+                              overlayLines(speedPercent_, window_->refreshHz(), opts_.windowOptions.noFocus));
         }
     }
     if (opts_.pace) {

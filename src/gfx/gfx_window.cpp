@@ -49,9 +49,9 @@ bool GameWindow::create(Device& dev, const WindowOptions& opts, std::string& err
                             nullptr, nullptr, inst, this);
     if (!hwnd_) { err = "CreateWindowEx failed"; return false; }
     if (!blitter_.init(dev, err) || !createBackBuffer(err)) { destroy(); return false; }
-    ShowWindow(hwnd_, SW_SHOW);
+    ShowWindow(hwnd_, opts.noFocus ? SW_SHOWNOACTIVATE : SW_SHOW);
     updateRefreshRate();
-    SetForegroundWindow(hwnd_);   // may be refused by Windows; the host then waits for a click (focus loss pauses the game)
+    if (!opts.noFocus) SetForegroundWindow(hwnd_);   // may be refused by Windows; the host then waits for a click (focus loss pauses the game)
     if (opts.fullscreen) toggleFullscreen();
     focused_ = GetForegroundWindow() == hwnd_;
     return true;

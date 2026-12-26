@@ -72,8 +72,8 @@ std::string displayLine(int hz);
 
 // The help text drawn in the top-left corner of the picture (visible in fullscreen too): speed first (with a note when the game
 // runs slower than the original), the display line when the refresh rate is known (displayHz > 0), then the controls.
-// speedPercent < 0 = not measured yet.
-std::vector<std::string> overlayLines(int speedPercent, int displayHz = 0);
+// speedPercent < 0 = not measured yet. testControl puts TEST CONTROL first, with what that means for the keyboard.
+std::vector<std::string> overlayLines(int speedPercent, int displayHz = 0, bool testControl = false);
 
 // The big notice drawn in the middle of the last picture while the game is paused (focus lost); shown even when F1 hid the help text.
 std::vector<std::string> pausedLines();

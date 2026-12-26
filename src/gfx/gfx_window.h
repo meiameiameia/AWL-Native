@@ -23,6 +23,7 @@ struct WindowOptions {
     uint32_t clientWidth = 640, clientHeight = 480;   // initial client area (the 1x size)
     bool fitLarge = true;                             // start at 2x (an exact multiple of the 640 x 480 base) when the screen has room for it
     bool fullscreen = false;
+    bool noFocus = false;                                       // test control: the window opens without taking the focus
     uint32_t aspectNum = 4, aspectDen = 3;            // display aspect of the picture (letterboxed in the client area)
 };
 
